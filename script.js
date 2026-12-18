@@ -141,64 +141,58 @@ const Utils = {
   }
 };
 
-// Модуль управления данными
+// Модуль управления данными (SQLite backend API + локальный кэш)
 class DataManager {
   constructor() {
-    this.storageKeys = {
-      transactions: 'finance_transactions',
-      categories: 'finance_categories',
-      settings: 'finance_settings'
+    this.apiBase = '/api';
+    this.cache = {
+      transactions: [],
+      categories: structuredClone(defaultCategories),
+      settings: { ...defaultSettings }
     };
     this.onError = null;
-    this.init();
   }
 
-  _read(key, fallback) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw === null) return fallback;
-      return JSON.parse(raw);
-    } catch (error) {
-      console.error(`Ошибка чтения localStorage (${key}):`, error);
-      if (typeof this.onError === 'function') {
-        this.onError('Ошибка чтения данных из хранилища');
-      }
-      return fallback;
+  async _request(method, endpoint, body = undefined) {
+    const options = {
+      method,
+      headers: { 'Content-Type': 'application/json' }
+    };
+    if (body !== undefined) {
+      options.body = JSON.stringify(body);
+    }
+
+    const res = await fetch(`${this.apiBase}${endpoint}`, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Ошибка сервера (${res.status})`);
+    }
+    return data;
+  }
+
+  _notifyError(message) {
+    console.error(message);
+    if (typeof this.onError === 'function') {
+      this.onError(message);
     }
   }
 
-  _write(key, value) {
+  async init() {
     try {
-      localStorage.setItem(key, JSON.stringify(value));
-      return true;
+      const state = await this._request('GET', '/state');
+      this.cache = {
+        transactions: Array.isArray(state.transactions) ? state.transactions : [],
+        categories: state.categories || structuredClone(defaultCategories),
+        settings: state.settings || { ...defaultSettings }
+      };
     } catch (error) {
-      console.error(`Ошибка записи в localStorage (${key}):`, error);
-      if (typeof this.onError === 'function') {
-        this.onError('Ошибка сохранения данных в хранилище');
-      }
-      return false;
-    }
-  }
-
-  init() {
-    try {
-      if (!localStorage.getItem(this.storageKeys.categories)) {
-        this.saveCategories(structuredClone(defaultCategories));
-      }
-      if (!localStorage.getItem(this.storageKeys.settings)) {
-        this.saveSettings({ ...defaultSettings });
-      }
-      if (!localStorage.getItem(this.storageKeys.transactions)) {
-        this.saveTransactions([]);
-      }
-    } catch (error) {
-      console.error('Ошибка инициализации localStorage:', error);
+      this._notifyError('Не удалось загрузить данные с сервера');
     }
   }
 
   // Транзакции
   getTransactions() {
-    const list = this._read(this.storageKeys.transactions, []);
+    const list = this.cache.transactions;
     if (!Array.isArray(list)) return [];
     return [...list].sort((a, b) => {
       if (b.date !== a.date) {
@@ -208,149 +202,96 @@ class DataManager {
     });
   }
 
-  saveTransactions(transactions) {
-    return this._write(this.storageKeys.transactions, transactions);
+  async addTransaction(transaction) {
+    const created = await this._request('POST', '/transactions', transaction);
+    this.cache.transactions.push(created);
+    return created;
   }
 
-  addTransaction(transaction) {
-    const transactions = this.getTransactions();
-    const newTransaction = {
-      id: Utils.generateUUID(),
-      type: transaction.type === 'income' ? 'income' : 'expense',
-      categoryId: String(transaction.categoryId),
-      amount: Math.round(Number(transaction.amount) * 100) / 100,
-      description: String(transaction.description || '').trim(),
-      date: transaction.date,
-      createdAt: Date.now()
-    };
-    transactions.push(newTransaction);
-    this.saveTransactions(transactions);
-    return newTransaction;
-  }
-
-  updateTransaction(id, updates) {
-    const transactions = this.getTransactions();
-    const index = transactions.findIndex((t) => t.id === id);
-    if (index === -1) return null;
-
-    const updated = {
-      ...transactions[index],
-      ...updates,
-      id: transactions[index].id,
-      amount: updates.amount !== undefined
-        ? Math.round(Number(updates.amount) * 100) / 100
-        : transactions[index].amount,
-      description: updates.description !== undefined
-        ? String(updates.description).trim()
-        : transactions[index].description
-    };
-    transactions[index] = updated;
-    this.saveTransactions(transactions);
+  async updateTransaction(id, updates) {
+    const updated = await this._request('PUT', `/transactions/${encodeURIComponent(id)}`, updates);
+    const index = this.cache.transactions.findIndex((t) => t.id === id);
+    if (index !== -1) {
+      this.cache.transactions[index] = updated;
+    }
     return updated;
   }
 
-  deleteTransaction(id) {
-    const transactions = this.getTransactions();
-    const filtered = transactions.filter((t) => t.id !== id);
-    this.saveTransactions(filtered);
-    return filtered.length !== transactions.length;
+  async deleteTransaction(id) {
+    await this._request('DELETE', `/transactions/${encodeURIComponent(id)}`);
+    const prevLen = this.cache.transactions.length;
+    this.cache.transactions = this.cache.transactions.filter((t) => t.id !== id);
+    return this.cache.transactions.length !== prevLen;
   }
 
   // Категории
   getCategories() {
-    const categories = this._read(this.storageKeys.categories, structuredClone(defaultCategories));
+    const categories = this.cache.categories;
     return {
       expense: Array.isArray(categories?.expense) ? categories.expense : [...defaultExpenseCategories],
       income: Array.isArray(categories?.income) ? categories.income : [...defaultIncomeCategories]
     };
   }
 
-  saveCategories(categories) {
-    return this._write(this.storageKeys.categories, categories);
-  }
-
-  addCategory(type, category) {
-    const categories = this.getCategories();
-    const list = categories[type];
-    if (!list) throw new Error('Неверный тип категории');
-
-    const baseId = category.id
-      ? Utils.slugifyCategory(category.id)
-      : Utils.slugifyCategory(category.name);
-
-    let uniqueId = baseId;
-    let counter = 1;
-    const allIds = new Set([
-      ...categories.expense.map((c) => c.id),
-      ...categories.income.map((c) => c.id)
-    ]);
-    while (allIds.has(uniqueId)) {
-      uniqueId = `${baseId}_${counter++}`;
+  async addCategory(type, category) {
+    const created = await this._request('POST', '/categories', { ...category, type });
+    if (!this.cache.categories[type]) {
+      this.cache.categories[type] = [];
     }
-
-    const newCategory = {
-      id: uniqueId,
-      name: String(category.name).trim(),
-      icon: String(category.icon || '📦').trim() || '📦',
-      system: false
-    };
-
-    list.push(newCategory);
-    this.saveCategories(categories);
-    return newCategory;
+    this.cache.categories[type].push(created);
+    return created;
   }
 
-  updateCategory(type, id, updates) {
-    const categories = this.getCategories();
-    const list = categories[type];
-    if (!list) return null;
-
+  async updateCategory(type, id, updates) {
+    const updated = await this._request(
+      'PUT',
+      `/categories/${encodeURIComponent(type)}/${encodeURIComponent(id)}`,
+      updates
+    );
+    const list = this.cache.categories[type] || [];
     const index = list.findIndex((c) => c.id === id);
-    if (index === -1) return null;
-
-    list[index] = {
-      ...list[index],
-      name: updates.name !== undefined ? String(updates.name).trim() : list[index].name,
-      icon: updates.icon !== undefined ? (String(updates.icon).trim() || '📦') : list[index].icon
-    };
-    this.saveCategories(categories);
-    return list[index];
+    if (index !== -1) {
+      list[index] = updated;
+    }
+    return updated;
   }
 
-  deleteCategory(type, id) {
-    const categories = this.getCategories();
-    const list = categories[type];
-    if (!list) return false;
-
-    const target = list.find((c) => c.id === id);
-    if (!target) return false;
-    if (target.system) {
-      throw new Error('Системную категорию нельзя удалить');
-    }
-
-    categories[type] = list.filter((c) => c.id !== id);
-    this.saveCategories(categories);
-    return true;
+  async deleteCategory(type, id) {
+    await this._request(
+      'DELETE',
+      `/categories/${encodeURIComponent(type)}/${encodeURIComponent(id)}`
+    );
+    const list = this.cache.categories[type] || [];
+    const prevLen = list.length;
+    this.cache.categories[type] = list.filter((c) => c.id !== id);
+    return this.cache.categories[type].length !== prevLen;
   }
 
   // Настройки
   getSettings() {
-    const settings = this._read(this.storageKeys.settings, { ...defaultSettings });
+    const settings = this.cache.settings;
     return {
       currency: settings?.currency || defaultSettings.currency,
       theme: settings?.theme === 'dark' ? 'dark' : 'light'
     };
   }
 
-  saveSettings(settings) {
-    return this._write(this.storageKeys.settings, settings);
+  async updateSetting(key, value) {
+    const updated = await this._request('PUT', '/settings', { [key]: value });
+    this.cache.settings = updated;
+    return updated;
   }
 
-  updateSetting(key, value) {
-    const settings = this.getSettings();
-    settings[key] = value;
-    this.saveSettings(settings);
-    return settings;
+  async importAll(data) {
+    const state = await this._request('POST', '/import', data);
+    this.cache = state;
+    return state;
+  }
+
+  async resetAll() {
+    const state = await this._request('POST', '/reset');
+    this.cache = state;
+    return state;
   }
 }
 
@@ -498,7 +439,7 @@ class ExportImportManager {
   importFromJSON(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = (e) => {
+      reader.onload = async (e) => {
         try {
           const data = JSON.parse(e.target.result);
 
@@ -529,11 +470,13 @@ class ExportImportManager {
             throw new Error('Некорректные данные транзакций в файле');
           }
 
-          this.dm.saveTransactions(data.transactions);
-          this.dm.saveCategories(data.categories);
-          this.dm.saveSettings({
-            currency: data.settings.currency || defaultSettings.currency,
-            theme: data.settings.theme === 'dark' ? 'dark' : 'light'
+          await this.dm.importAll({
+            transactions: data.transactions,
+            categories: data.categories,
+            settings: {
+              currency: data.settings.currency || defaultSettings.currency,
+              theme: data.settings.theme === 'dark' ? 'dark' : 'light'
+            }
           });
 
           resolve();
@@ -637,7 +580,7 @@ class UIManager {
 
     // Делегирование кликов в основном контенте
     const appContent = document.getElementById('app-content');
-    appContent.addEventListener('click', (e) => {
+    appContent.addEventListener('click', async (e) => {
       const target = e.target.closest('button');
       if (!target) return;
 
@@ -656,9 +599,13 @@ class UIManager {
       if (target.classList.contains('delete-transaction-btn')) {
         const id = target.dataset.id;
         if (confirm('Удалить транзакцию?')) {
-          this.dm.deleteTransaction(id);
-          this.renderCurrentView();
-          this.showNotification('Транзакция удалена', 'success');
+          try {
+            await this.dm.deleteTransaction(id);
+            this.renderCurrentView();
+            this.showNotification('Транзакция удалена', 'success');
+          } catch (error) {
+            this.showNotification(error.message, 'error');
+          }
         }
         return;
       }
@@ -684,7 +631,7 @@ class UIManager {
         const { id, type } = target.dataset;
         if (confirm('Удалить категорию?')) {
           try {
-            this.dm.deleteCategory(type, id);
+            await this.dm.deleteCategory(type, id);
             this.renderCurrentView();
             this.showNotification('Категория удалена', 'success');
           } catch (error) {
@@ -714,8 +661,12 @@ class UIManager {
 
       if (target.id === 'reset-data-btn') {
         if (confirm('Вы уверены? Все данные будут удалены безвозвратно!')) {
-          localStorage.clear();
-          location.reload();
+          try {
+            await this.dm.resetAll();
+            location.reload();
+          } catch (error) {
+            this.showNotification(error.message, 'error');
+          }
         }
       }
     });
@@ -756,8 +707,12 @@ class UIManager {
       }
 
       if (target.id === 'currency-select') {
-        this.dm.updateSetting('currency', target.value);
-        this.showNotification('Валюта обновлена', 'success');
+        try {
+          await this.dm.updateSetting('currency', target.value);
+          this.showNotification('Валюта обновлена', 'success');
+        } catch (error) {
+          this.showNotification(error.message, 'error');
+        }
         return;
       }
 
@@ -1237,7 +1192,7 @@ class UIManager {
         });
       });
 
-      document.getElementById('transaction-form').addEventListener('submit', (e) => {
+      document.getElementById('transaction-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const formData = new FormData(e.target);
         const transaction = {
@@ -1254,16 +1209,20 @@ class UIManager {
           return;
         }
 
-        if (isEdit) {
-          this.dm.updateTransaction(data.id, transaction);
-          this.showNotification('Транзакция обновлена', 'success');
-        } else {
-          this.dm.addTransaction(transaction);
-          this.showNotification('Транзакция добавлена', 'success');
-        }
+        try {
+          if (isEdit) {
+            await this.dm.updateTransaction(data.id, transaction);
+            this.showNotification('Транзакция обновлена', 'success');
+          } else {
+            await this.dm.addTransaction(transaction);
+            this.showNotification('Транзакция добавлена', 'success');
+          }
 
-        this.hideModal();
-        this.renderCurrentView();
+          this.hideModal();
+          this.renderCurrentView();
+        } catch (error) {
+          this.showNotification(error.message, 'error');
+        }
       });
 
       document.getElementById('transaction-amount').focus();
@@ -1301,7 +1260,7 @@ class UIManager {
         </div>
       `;
 
-      document.getElementById('category-form').addEventListener('submit', (e) => {
+      document.getElementById('category-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const formData = new FormData(e.target);
         const name = String(formData.get('name') || '').trim();
@@ -1312,16 +1271,20 @@ class UIManager {
           return;
         }
 
-        if (isEdit) {
-          this.dm.updateCategory(catType, data.category.id, { name, icon });
-          this.showNotification('Категория обновлена', 'success');
-        } else {
-          this.dm.addCategory(catType, { name, icon });
-          this.showNotification('Категория добавлена', 'success');
-        }
+        try {
+          if (isEdit) {
+            await this.dm.updateCategory(catType, data.category.id, { name, icon });
+            this.showNotification('Категория обновлена', 'success');
+          } else {
+            await this.dm.addCategory(catType, { name, icon });
+            this.showNotification('Категория добавлена', 'success');
+          }
 
-        this.hideModal();
-        this.renderCurrentView();
+          this.hideModal();
+          this.renderCurrentView();
+        } catch (error) {
+          this.showNotification(error.message, 'error');
+        }
       });
 
       document.getElementById('category-name').focus();
@@ -1442,11 +1405,15 @@ class UIManager {
     document.body.classList.toggle('dark-theme', settings.theme === 'dark');
   }
 
-  toggleTheme() {
+  async toggleTheme() {
     const settings = this.dm.getSettings();
     const newTheme = settings.theme === 'light' ? 'dark' : 'light';
-    this.dm.updateSetting('theme', newTheme);
-    this.loadTheme();
+    try {
+      await this.dm.updateSetting('theme', newTheme);
+      this.loadTheme();
+    } catch (error) {
+      this.showNotification(error.message, 'error');
+    }
   }
 }
 
@@ -1456,8 +1423,9 @@ let calculator;
 let uiManager;
 let exportImportManager;
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   dataManager = new DataManager();
+  await dataManager.init();
   calculator = new Calculator(dataManager);
   exportImportManager = new ExportImportManager(dataManager);
   uiManager = new UIManager(dataManager, calculator, exportImportManager);
