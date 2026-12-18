@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Учёт личных финансов</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Навигация -->
+  <nav class="main-nav" aria-label="Основная навигация">
+    <button type="button" data-view="dashboard" class="nav-btn active" aria-current="page">
+      <span class="icon" aria-hidden="true">📊</span>
+      <span class="label">Дашборд</span>
+    </button>
+    <button type="button" data-view="transactions" class="nav-btn">
+      <span class="icon" aria-hidden="true">💳</span>
+      <span class="label">Транзакции</span>
+    </button>
+    <button type="button" data-view="categories" class="nav-btn">
+      <span class="icon" aria-hidden="true">📁</span>
+      <span class="label">Категории</span>
+    </button>
+    <button type="button" data-view="settings" class="nav-btn">
+      <span class="icon" aria-hidden="true">⚙️</span>
+      <span class="label">Настройки</span>
+    </button>
+  </nav>
+
+  <!-- Основной контент -->
+  <main id="app-content" class="container" aria-live="polite">
+    <!-- Динамически рендерится JavaScript -->
+  </main>
+
+  <!-- Контейнер для модальных окон -->
+  <div id="modal-container" aria-hidden="true"></div>
+
+  <!-- Контейнер для уведомлений -->
+  <div id="notification-container" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
